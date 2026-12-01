@@ -1,0 +1,491 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shortwave UTC Monitor</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<meta name="theme-color" content="#0f172a">
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --live:#22c55e; --soon:#f59e0b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:1.25rem; }
+  .wrap { max-width:1100px; margin:0 auto; }
+  .bar { display:flex; flex-wrap:wrap; gap:0.75rem; align-items:center; justify-content:space-between; background:var(--card); padding:1rem 1.25rem; border-radius:12px; margin-bottom:0.85rem; }
+  .clock { font-size:1.3rem; font-weight:700; color:var(--accent); font-variant-numeric:tabular-nums; margin-top:0.2rem; }
+  .controls { display:flex; flex-wrap:wrap; gap:0.5rem; align-items:center; }
+  input, select, button, .btn-link { background:#0f172a; color:var(--text); border:1px solid #334155; border-radius:8px; padding:0.45rem 0.7rem; font-size:0.88rem; text-decoration:none; }
+  button { cursor:pointer; background:#0284c7; border-color:#0284c7; font-weight:600; }
+  button.secondary { background:#334155; border-color:#475569; }
+  .status-line { color:var(--muted); font-size:0.84rem; margin-bottom:0.75rem; display:flex; flex-wrap:wrap; gap:1rem; justify-content:space-between; }
+  .table-wrap { overflow-x:auto; background:var(--card); border-radius:12px; }
+  table { width:100%; border-collapse:collapse; min-width:680px; }
+  th, td { padding:0.58rem 0.75rem; text-align:left; border-bottom:1px solid #334155; font-size:0.88rem; }
+  th { color:var(--muted); font-size:0.76rem; text-transform:uppercase; letter-spacing:0.04em; }
+  .pill { display:inline-block; padding:0.15rem 0.5rem; border-radius:999px; font-size:0.74rem; font-weight:700; white-space:nowrap; }
+  .on-air { background:rgba(34,197,94,0.2); color:var(--live); }
+  .upcoming { background:rgba(245,158,11,0.2); color:var(--soon); }
+  .sched { background:rgba(148,163,184,0.15); color:var(--muted); }
+  .toast { position:fixed; bottom:1rem; right:1rem; background:#0284c7; color:#fff; padding:0.9rem 1.1rem; border-radius:10px; box-shadow:0 10px 25px rgba(0,0,0,0.45); display:none; max-width:340px; z-index:99; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar">
+    <div>
+      <div style="font-weight:700;font-size:1.1rem;">Shortwave Broadcast UTC Monitor</div>
+      <div class="clock" id="utcClock">--:--:-- UTC</div>
+    </div>
+    <div class="controls">
+      <input id="langInput" value="Korean" placeholder="Language or ALL" size="12">
+      <select id="leadSelect" title="Notify before start">
+        <option value="0">At start (0m)</option>
+        <option value="1">1 min before</option>
+        <option value="5" selected>5 min before</option>
+        <option value="10">10 min before</option>
+        <option value="15">15 min before</option>
+      </select>
+      <label style="display:inline-flex;align-items:center;gap:0.3rem;font-size:0.85rem;color:var(--muted);">
+        <input type="checkbox" id="onAirOnly"> On Air only
+      </label>
+      <button id="enableBtn">Enable Notifications</button>
+      <button id="testBtn" class="secondary">Test Alert</button>
+      <button id="downloadCsvBtn" class="secondary">Download CSV</button>
+      <label class="btn-link" style="cursor:pointer;">
+        Load PDF <input type="file" id="pdfFileInput" accept=".pdf" style="display:none;">
+      </label>
+    </div>
+  </div>
+  <div class="status-line">
+    <span id="pdfStatus">Loading asiaSW.pdf...</span>
+    <span id="permStatus"></span>
+  </div>
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr><th>Start (UTC)</th><th>End (UTC)</th><th>Days</th><th>Language</th><th>kHz</th><th>Station</th><th>Status</th></tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script type="module">
+import * as pdfjsLib from 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.7.76/pdf.min.mjs';
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.7.76/pdf.worker.min.mjs';
+
+const TIME_RANGE_RE = /(?<start>\d{4})v?(?:\([^)]*\))?\s*-\s*(?:up to\s+)?(?<end>\d{4}|\?\?\?\?)v?/;
+const TIME_RANGE_GLOBAL_RE = /(?<start>\d{4})v?(?:\([^)]*\))?\s*-\s*(?:up to\s+)?(?<end>\d{4}|\?\?\?\?)v?/g;
+const KHZ_TOKEN_RE = /^\d{3,5}(?:[./-]\d+)?$/;
+
+let swReg = null;
+let allBroadcasts = [];
+const notifiedKeys = new Set();
+
+function showInPageToast(title, body) {
+  const el = document.getElementById('toast');
+  el.innerHTML = '<strong>' + title + '</strong><br><span style="font-size:0.85rem">' + body + '</span>';
+  el.style.display = 'block';
+  setTimeout(() => { el.style.display = 'none'; }, 7000);
+}
+
+async function fireNotification(title, body) {
+  showInPageToast(title, body);
+  if ('Notification' in window && Notification.permission === 'granted') {
+    const opts = { body, tag: title + body, requireInteraction: false };
+    if (swReg && swReg.showNotification) {
+      await swReg.showNotification(title, opts);
+    } else {
+      new Notification(title, opts);
+    }
+  }
+}
+
+function updatePermLabel() {
+  const p = ('Notification' in window) ? Notification.permission : 'unsupported';
+  document.getElementById('permStatus').textContent = 'Notifications: ' + p;
+}
+
+async function initSW() {
+  if ('serviceWorker' in navigator) {
+    try { swReg = await navigator.serviceWorker.register('./sw.js'); } catch {}
+  }
+  updatePermLabel();
+}
+
+function wordContainsCi(haystack, needle) {
+  if (!needle) return true;
+  const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('(?<![A-Za-z0-9])' + esc + '(?![A-Za-z0-9])', 'i').test(haystack);
+}
+
+function updateSectionContext(trimmed, sectionTitle, sectionLang) {
+  if (!trimmed || trimmed.length > 85) return [sectionTitle, sectionLang];
+  if (trimmed.includes('.') && !trimmed.includes('St.')) return [sectionTitle, sectionLang];
+
+  if (trimmed.includes('CNR-1') || trimmed.includes('CNR-2') || trimmed.includes('Chinese Service')) return [trimmed, 'Chinese'];
+  if (trimmed.includes('Radio Nikkei')) return [trimmed, 'Japanese'];
+  if (trimmed.includes('Kyrgyz Service')) return [trimmed, 'Kyrgyz'];
+  if (trimmed.includes('Kazakh Service')) return [trimmed, 'Kazakh'];
+  if (trimmed.includes('Mongolian Service')) return [trimmed, 'Mongolian'];
+  if (trimmed.includes('Uighur Service')) return [trimmed, 'Uighur'];
+  if (trimmed.includes('Tibetan Service')) return [trimmed, 'Tibetan'];
+  if (trimmed.includes('Hello Xizang')) return [trimmed, 'English'];
+  if (trimmed.includes('Japanese Service')) return [trimmed, 'Japanese'];
+  if (trimmed.includes('Voice of Vietnam - 1st')) return [trimmed, 'Vietnamese'];
+  if (trimmed.includes('Voice of Vietnam - 4th')) return [trimmed, 'Ethnic languages'];
+  if (trimmed.includes('Voice of Guangxi') || trimmed.includes('Beibu Bay')) return [trimmed, 'Chinese/ASEAN'];
+  if (trimmed.includes('RTM testing')) return [trimmed, 'Malay/Various'];
+
+  const skip = ['http', 'Transmitter site', 'Target', 'Silent period', 'Duration', 'Note:', 'Frequencies:'];
+  if (/^[A-Z]/.test(trimmed) && !skip.some(t => trimmed.includes(t))) {
+    return [trimmed, sectionLang];
+  }
+  return [sectionTitle, sectionLang];
+}
+
+function reconstructLayoutLines(textContent) {
+  const rows = [];
+  for (const item of textContent.items) {
+    if (!item.str) continue;
+    const x = item.transform[4];
+    const y = item.transform[5];
+    const w = item.width || (item.str.length * 5);
+    let row = rows.find(r => Math.abs(r.y - y) <= 2.5);
+    if (!row) {
+      row = { y, items: [] };
+      rows.push(row);
+    }
+    row.items.push({ x, w, str: item.str });
+  }
+  rows.sort((a, b) => b.y - a.y);
+
+  const lines = [];
+  let prevY = null;
+  for (const row of rows) {
+    if (prevY !== null && prevY - row.y > 16) lines.push('');
+    prevY = row.y;
+    row.items.sort((a, b) => a.x - b.x);
+    let line = '';
+    let curX = 0;
+    for (const it of row.items) {
+      const gap = it.x - curX;
+      const spaces = gap > 3 ? Math.max(1, Math.round(gap / 4.2)) : 0;
+      if (line.length > 0 && spaces > 0) line += ' '.repeat(spaces);
+      else if (line.length === 0 && it.x > 10) line += ' '.repeat(Math.round(it.x / 4.2));
+      line += it.str;
+      curX = it.x + it.w;
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
+function parseLines(lines) {
+  const broadcasts = [];
+  let sectionTitle = 'General';
+  let sectionLang = '';
+  let tblType = null;
+  let colTime = -1, colDays = -1, colLang = -1, colStation = -1, colKhz = -1;
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/[\r\n]+$/, '');
+    const trimmed = line.trim();
+
+    if (!trimmed) { tblType = null; continue; }
+    if (/^\d{1,3}$/.test(trimmed)) continue;
+
+    let pTime = line.indexOf('Times/UTC');
+    if (pTime === -1) pTime = line.indexOf('Time/UTC');
+    if (pTime === -1) {
+      const mUtc = /(?:^|\s)UTC(?:\s|$)/.exec(line);
+      if (mUtc && (line.includes('Language') || line.includes('Days'))) {
+        pTime = line.indexOf('UTC', mUtc.index);
+      }
+    }
+
+    if (pTime !== -1) {
+      let pLang = line.indexOf('Language');
+      if (pLang === -1) pLang = line.indexOf('Content');
+      const pDays = line.indexOf('Days');
+      let pKhz = line.indexOf('kHz');
+      if (pKhz === -1) pKhz = line.indexOf('kH');
+      let pStat = line.indexOf('Station');
+      if (pStat === -1) pStat = line.indexOf('Service');
+
+      if (line.indexOf('Time/UTC', pTime + 8) !== -1) {
+        tblType = 'THREE_COL';
+      } else if (pKhz !== -1 && pKhz < pTime && pLang === -1) {
+        tblType = 'KHZ_TIME_END';
+        colKhz = pKhz; colTime = pTime;
+      } else if (pDays !== -1 && pDays < pTime && pLang === -1) {
+        tblType = 'DAYS_TIME_KHZ';
+        colDays = pDays; colTime = pTime; colKhz = pKhz;
+      } else if (pLang === -1 && line.includes('Frequencies')) {
+        tblType = 'TIME_FREQ';
+        colTime = pTime;
+      } else if (pLang !== -1) {
+        tblType = 'TIME_LANG';
+        colTime = pTime; colDays = pDays; colLang = pLang; colStation = pStat; colKhz = pKhz;
+      } else {
+        tblType = null;
+      }
+      continue;
+    }
+
+    if (!tblType) {
+      [sectionTitle, sectionLang] = updateSectionContext(trimmed, sectionTitle, sectionLang);
+      continue;
+    }
+
+    if (tblType === 'THREE_COL') {
+      const matches = [...line.matchAll(TIME_RANGE_GLOBAL_RE)];
+      for (let i = 0; i < matches.length; i++) {
+        const m = matches[i];
+        const endBound = i + 1 < matches.length ? matches[i + 1].index : line.length;
+        const lang = line.slice(m.index + m[0].length, endBound).trim();
+        broadcasts.push({
+          start_utc: m.groups.start, end_utc: m.groups.end,
+          days: 'Daily', language: lang, khz: '', station: sectionTitle
+        });
+      }
+    } else if (tblType === 'KHZ_TIME_END') {
+      const firstTok = trimmed.split(/\s+/)[0];
+      if (/^\d/.test(firstTok)) {
+        const scanStart = colTime >= 0 ? Math.max(0, colTime - 4) : 0;
+        for (const m of line.slice(scanStart).matchAll(TIME_RANGE_GLOBAL_RE)) {
+          broadcasts.push({
+            start_utc: m.groups.start, end_utc: m.groups.end,
+            days: 'Daily', language: sectionLang || 'Chinese', khz: firstTok, station: sectionTitle
+          });
+        }
+      } else {
+        tblType = null;
+        [sectionTitle, sectionLang] = updateSectionContext(trimmed, sectionTitle, sectionLang);
+      }
+    } else if (tblType === 'DAYS_TIME_KHZ' || tblType === 'TIME_FREQ') {
+      const m = TIME_RANGE_RE.exec(line);
+      if (m) {
+        const days = tblType === 'DAYS_TIME_KHZ' ? (line.slice(0, m.index).trim() || 'Daily') : 'Daily';
+        const afterToks = line.slice(m.index + m[0].length).trim().split(/\s+/);
+        broadcasts.push({
+          start_utc: m.groups.start, end_utc: m.groups.end,
+          days, language: sectionLang || 'Unknown', khz: afterToks[0] || '', station: sectionTitle
+        });
+      } else {
+        tblType = null;
+        [sectionTitle, sectionLang] = updateSectionContext(trimmed, sectionTitle, sectionLang);
+      }
+    } else if (tblType === 'TIME_LANG') {
+      const sStart = Math.max(0, colTime - 4);
+      const sEnd = Math.min(line.length, colTime + 22);
+      const m = TIME_RANGE_RE.exec(line.slice(sStart, sEnd));
+      if (m) {
+        let cursor = sStart + m.index + m[0].length;
+        while (cursor < line.length && line[cursor] === ' ') cursor++;
+
+        let days = 'Daily';
+        if (colDays !== -1 && colDays > colTime) {
+          const rest = line.slice(cursor);
+          if (rest.startsWith('24 Dec.')) {
+            days = '24 Dec.'; cursor += 7;
+          } else {
+            const tok = rest.trim().split(/\s+/)[0] || '';
+            days = tok || 'Daily';
+            cursor += tok.length;
+          }
+          while (cursor < line.length && line[cursor] === ' ') cursor++;
+        }
+
+        let station = '';
+        if (colStation !== -1 && colStation < colLang && colLang < line.length) {
+          const gap = /\s{2,}/.exec(line.slice(cursor));
+          if (gap && (cursor + gap.index + gap[0].length) <= colLang + 8) {
+            station = line.slice(cursor, cursor + gap.index).trim();
+            cursor += gap.index + gap[0].length;
+          } else {
+            let langPos = Math.min(colLang, line.length);
+            while (langPos > cursor && !/\s/.test(line[langPos - 1])) langPos--;
+            station = line.slice(cursor, langPos).trim();
+            cursor = langPos;
+          }
+        }
+        if (!station) station = sectionTitle;
+
+        const langSlice = line.slice(cursor);
+        let language = '';
+        let khz = '';
+        if (colKhz !== -1 && colKhz < colLang) {
+          language = langSlice.trim().split(/\s{2,}/)[0];
+          const kstart = Math.max(0, colKhz - 4);
+          khz = (line.slice(kstart).trim().split(/\s+/)[0]) || '';
+        } else {
+          const parts = langSlice.trim().split(/\s+/);
+          const langParts = [];
+          for (let i = 0; i < parts.length; i++) {
+            const tok = parts[i];
+            if (KHZ_TOKEN_RE.test(tok)) { khz = tok; break; }
+            if (tok === 'moves') break;
+            if ((tok === 'P' || tok === 'M') && i > 0 && i + 1 < parts.length && KHZ_TOKEN_RE.test(parts[i + 1])) continue;
+            langParts.push(tok);
+          }
+          language = langParts.join(' ');
+        }
+
+        broadcasts.push({
+          start_utc: m.groups.start, end_utc: m.groups.end,
+          days, language, khz, station
+        });
+      } else {
+        const firstTok = trimmed.split(/\s+/)[0];
+        if (!/^\d+$/.test(firstTok)) {
+          tblType = null;
+          [sectionTitle, sectionLang] = updateSectionContext(trimmed, sectionTitle, sectionLang);
+        }
+      }
+    }
+  }
+  return broadcasts;
+}
+
+async function loadPdfFromBuffer(arrayBuffer, label) {
+  document.getElementById('pdfStatus').textContent = 'Parsing ' + label + '...';
+  const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+  const allLines = [];
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const tc = await page.getTextContent();
+    allLines.push(...reconstructLayoutLines(tc));
+  }
+  allBroadcasts = parseLines(allLines);
+  document.getElementById('pdfStatus').textContent = 'Loaded ' + label + ' (' + allBroadcasts.length + ' schedule entries)';
+  renderTable();
+}
+
+async function loadDefaultPdf() {
+  try {
+    const res = await fetch('./asiaSW.pdf');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    await loadPdfFromBuffer(await res.arrayBuffer(), 'asiaSW.pdf');
+  } catch (err) {
+    document.getElementById('pdfStatus').textContent = 'asiaSW.pdf not found in repo yet — upload it or click "Load PDF".';
+  }
+}
+
+function computeStatus(startUtc, endUtc, curMin) {
+  if (!/^\d{4}$/.test(startUtc) || !/^\d{4}$/.test(endUtc)) return 'UNKNOWN';
+  const s = parseInt(startUtc.slice(0, 2), 10) * 60 + parseInt(startUtc.slice(2, 4), 10);
+  const e = parseInt(endUtc.slice(0, 2), 10) * 60 + parseInt(endUtc.slice(2, 4), 10);
+  if (s <= e) return (curMin >= s && curMin < e) ? 'ON AIR' : 'SCHEDULED';
+  return (curMin >= s || curMin < e) ? 'ON AIR' : 'SCHEDULED';
+}
+
+function minsUntil(startUtc, curMin) {
+  if (!/^\d{4}$/.test(startUtc)) return 9999;
+  const s = parseInt(startUtc.slice(0, 2), 10) * 60 + parseInt(startUtc.slice(2, 4), 10);
+  let diff = s - curMin;
+  if (diff < 0) diff += 1440;
+  return diff;
+}
+
+function fmtTime(hhmm) {
+  return /^\d{4}$/.test(hhmm) ? (hhmm.slice(0, 2) + ':' + hhmm.slice(2, 4)) : hhmm;
+}
+
+function getFilteredRows() {
+  const lang = document.getElementById('langInput').value.trim() || 'ALL';
+  const showAll = lang.toUpperCase() === 'ALL' || lang === '*';
+  const onAirOnly = document.getElementById('onAirOnly').checked;
+  const now = new Date();
+  const curMin = now.getUTCHours() * 60 + now.getUTCMinutes();
+
+  const out = [];
+  for (const b of allBroadcasts) {
+    if (!showAll && !wordContainsCi(b.language, lang)) continue;
+    const status = computeStatus(b.start_utc, b.end_utc, curMin);
+    if (onAirOnly && status !== 'ON AIR') continue;
+    out.push({ ...b, status, diff: minsUntil(b.start_utc, curMin) });
+  }
+  return out;
+}
+
+function renderTable() {
+  const now = new Date();
+  const lead = parseInt(document.getElementById('leadSelect').value, 10);
+  const dayKey = now.toISOString().slice(0, 10);
+  const tbody = document.getElementById('rows');
+  tbody.innerHTML = '';
+
+  for (const b of getFilteredRows()) {
+    const isSoon = b.status !== 'ON AIR' && b.diff >= 0 && b.diff <= lead;
+    if (isSoon) {
+      const key = dayKey + '|' + b.start_utc + '|' + b.language + '|' + b.khz;
+      if (!notifiedKeys.has(key)) {
+        notifiedKeys.add(key);
+        const msg = b.language + ' on ' + (b.khz || '?') + ' kHz (' + b.station + ') starts at ' + fmtTime(b.start_utc) + ' UTC';
+        fireNotification('Upcoming Broadcast (' + (b.diff === 0 ? 'NOW' : 'in ' + b.diff + 'm') + ')', msg);
+      }
+    }
+    const tr = document.createElement('tr');
+    const cls = b.status === 'ON AIR' ? 'on-air' : (isSoon ? 'upcoming' : 'sched');
+    const label = isSoon ? ('IN ' + b.diff + 'M') : b.status;
+    tr.innerHTML =
+      '<td>' + fmtTime(b.start_utc) + '</td>' +
+      '<td>' + fmtTime(b.end_utc) + '</td>' +
+      '<td>' + b.days + '</td>' +
+      '<td>' + b.language + '</td>' +
+      '<td>' + (b.khz || '-') + '</td>' +
+      '<td>' + b.station + '</td>' +
+      '<td><span class="pill ' + cls + '">' + label + '</span></td>';
+    tbody.appendChild(tr);
+  }
+}
+
+document.getElementById('enableBtn').addEventListener('click', async () => {
+  if ('Notification' in window) {
+    await Notification.requestPermission();
+    updatePermLabel();
+  }
+});
+
+document.getElementById('testBtn').addEventListener('click', () => {
+  fireNotification('Shortwave Alert Test', 'Live UTC monitor active at ' + new Date().toISOString().slice(11, 19) + ' UTC');
+});
+
+document.getElementById('downloadCsvBtn').addEventListener('click', () => {
+  const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+  const esc = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const lines = ['start_utc,end_utc,days,language,khz,station,status,updated_utc'];
+  for (const b of getFilteredRows()) {
+    lines.push([fmtTime(b.start_utc), fmtTime(b.end_utc), b.days, b.language, b.khz, b.station, b.status, nowStr].map(esc).join(','));
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'broadcasts_live.csv';
+  a.click();
+  URL.revokeObjectURL(a.href);
+});
+
+document.getElementById('pdfFileInput').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (file) await loadPdfFromBuffer(await file.arrayBuffer(), file.name);
+});
+
+document.getElementById('langInput').addEventListener('input', renderTable);
+document.getElementById('onAirOnly').addEventListener('change', renderTable);
+document.getElementById('leadSelect').addEventListener('change', renderTable);
+
+function tickClock() {
+  document.getElementById('utcClock').textContent = new Date().toISOString().slice(11, 19) + ' UTC';
+}
+
+initSW();
+loadDefaultPdf();
+tickClock();
+setInterval(tickClock, 1000);
+setInterval(renderTable, 10000);
+</script>
+</body>
+</html>
